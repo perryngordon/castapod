@@ -1,0 +1,19 @@
+{
+  "id": "castapod-triggers",
+  "name": "Castapod Triggers",
+  "description": "Deterministic slash-command dispatch for Castapod's podcast/recipe/how-to/Morse trigger endpoints.",
+  "version": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "castapod_dispatch"
+    ]
+  }
+}

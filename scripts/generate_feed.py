@@ -46,11 +46,12 @@ def rfc822(dt: datetime) -> str:
     return dt.strftime("%a, %d %b %Y %H:%M:%S %z")
 
 
-def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path):
+def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path,
+                series_title=SERIES_TITLE, series_description=SERIES_DESCRIPTION,
+                category="Education", guid_prefix="hidden-skeleton"):
     episode_dirs = sorted(p for p in episodes_dir.iterdir() if p.is_dir())
     items_xml = []
     mtn = timezone(timedelta(hours=-6))
-    pub_base = datetime(2026, 8, 17, 12, 0, 0, tzinfo=mtn)
 
     for i, ep_dir in enumerate(episode_dirs):
         meta_path = ep_dir / "metadata.md"
@@ -68,12 +69,21 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
         mp3_url = f"{base_url}/{mp3_path.name}"
         cover_url = f"{base_url}/{cover_path.name}"
         size_bytes = mp3_path.stat().st_size
-        pub_date = pub_base - timedelta(days=(len(episode_dirs) - 1 - i) * 7)
-        guid = f"hidden-skeleton-ep{i+1:02d}"
+        # Stable, real publish date from the final mp3's own mtime — NOT recomputed from a
+        # sliding schedule based on current episode count. A pubDate that shifts backward on
+        # every feed regen (as episodes are added) confuses podcast apps that key caching off
+        # guid+pubDate, and can manifest as duplicate or vanished episodes client-side.
+        pub_date = datetime.fromtimestamp(mp3_path.stat().st_mtime, tz=mtn)
+        guid = f"{guid_prefix}-ep{i+1:02d}"
 
         chapters_json_url = ""
         if chapters:
-            pc_chapters_path = ep_dir / "podcast_chapters.json"
+            # Filename must be unique per episode — every episode's chapters used to write
+            # to the exact same bare "podcast_chapters.json", the same collision pattern as
+            # the audio/cover files, just never actually surfaced because stage_publish never
+            # copied this file to the public folder at all (so every episode's chapter link
+            # 404s regardless — this fixes both the collision and the missing publish step).
+            pc_chapters_path = ep_dir / f"podcast_chapters_ep{i+1:02d}.json"
             pc_chapters_path.write_text(json.dumps({
                 "version": "1.2.0",
                 "chapters": [
@@ -121,15 +131,15 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
      xmlns:podcast="https://podcastindex.org/namespace/1.0"
      xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>{escape(SERIES_TITLE)}</title>
-    <description>{escape(SERIES_DESCRIPTION)}</description>
+    <title>{escape(series_title)}</title>
+    <description>{escape(series_description)}</description>
     <link>{escape(feed_url)}</link>
     <atom:link href="{escape(feed_url)}" rel="self" type="application/rss+xml"/>
     <language>{SERIES_LANGUAGE}</language>
     <itunes:author>{escape(SERIES_AUTHOR)}</itunes:author>
     <itunes:explicit>false</itunes:explicit>
     <itunes:image href="{escape(series_cover_url)}"/>
-    <itunes:category text="Education"/>
+    <itunes:category text="{escape(category)}"/>
     <generator>castapod podcast agent</generator>
     {''.join(items_xml)}
   </channel>
@@ -137,7 +147,8 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
 """
     out_path.write_text(feed, encoding="utf-8")
     print(f"Wrote {out_path} ({len(episode_dirs)} episode(s))")
-    return [ep_dir / "podcast_chapters.json" for ep_dir in episode_dirs if (ep_dir / "chapters.json").exists()]
+    return [ep_dir / f"podcast_chapters_ep{i+1:02d}.json" for i, ep_dir in enumerate(episode_dirs)
+            if (ep_dir / "chapters.json").exists()]
 
 
 if __name__ == "__main__":
@@ -146,5 +157,11 @@ if __name__ == "__main__":
     parser.add_argument("--base-url", required=True, help="Public URL prefix files are uploaded under")
     parser.add_argument("--feed-url", required=True, help="Public URL the feed itself will be served from")
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--series-title", default=SERIES_TITLE)
+    parser.add_argument("--series-description", default=SERIES_DESCRIPTION)
+    parser.add_argument("--category", default="Education")
+    parser.add_argument("--guid-prefix", default="hidden-skeleton")
     args = parser.parse_args()
-    build_feed(args.episodes_dir, args.base_url, args.feed_url, args.out)
+    build_feed(args.episodes_dir, args.base_url, args.feed_url, args.out,
+               series_title=args.series_title, series_description=args.series_description,
+               category=args.category, guid_prefix=args.guid_prefix)

@@ -37,12 +37,20 @@ def parse_chapters(script_path: Path):
     return chapters
 
 
+def slugify(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--script", required=True, type=Path)
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--speaker", default=SPEAKER)
     parser.add_argument("--instruct", default=INSTRUCT)
+    parser.add_argument("--split", action="store_true",
+                         help="Write each chapter as its own standalone WAV (NN_slug.wav) "
+                              "instead of concatenating into one episode.wav — for shows "
+                              "where each section should be an independently playable episode.")
     args = parser.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -52,6 +60,30 @@ def main():
 
     print(f"Loading {MODEL_ID} ...")
     model = load(MODEL_ID)
+
+    if args.split:
+        manifest = []
+        for i, (name, body) in enumerate(chapters, start=1):
+            print(f"Rendering section {i}: {name} ({len(body)} chars)")
+            results = list(
+                model.generate_custom_voice(
+                    text=body,
+                    speaker=args.speaker,
+                    language="English",
+                    instruct=args.instruct,
+                )
+            )
+            audio = np.array(results[0].audio, dtype=np.float32)
+            filename = f"{i:02d}_{slugify(name)}.wav"
+            sf.write(args.out_dir / filename, audio, SAMPLE_RATE)
+            manifest.append({
+                "index": i, "title": name, "filename": filename,
+                "duration_seconds": round(len(audio) / SAMPLE_RATE, 2),
+            })
+            print(f"Wrote {filename} ({manifest[-1]['duration_seconds']}s)")
+        (args.out_dir / "sections.json").write_text(json.dumps(manifest, indent=2))
+        print(f"Wrote sections.json ({len(manifest)} section(s))")
+        return
 
     gap = np.zeros(int(CHAPTER_GAP_SECONDS * SAMPLE_RATE), dtype=np.float32)
     full_audio = []
