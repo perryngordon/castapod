@@ -8,6 +8,11 @@ with its own persistent state. Two distinct modes:
   Train — one or more items back-to-back, each item's audio followed (after a pause) by a
           spoken TTS reveal of the answer; listen-and-learn, no reply expected, not graded.
 
+pve CT 216 version: Matrix credentials and room come from /etc/castapod.env
+(MATRIX_HOMESERVER / MATRIX_TOKEN / MORSE_MATRIX_ROOM), spoken answers use the Linux TTS
+(tts_qwen3_cli.py) and Whisper (transcribe.py), and every spoken answer is cached in
+answers/ once it passes QA — the item bank is fixed, so each answer is only rendered once.
+
 Endpoints:
   POST /morse/quiz        {"category": optional, "difficulty": optional}
                            -> sends one ungraded-audio item, tracks it pending
@@ -17,13 +22,19 @@ Endpoints:
                            -> sends a training session: item -> pause -> spoken answer, repeated
   GET  /morse/pending      -> list of outstanding (ungraded) quiz items
   GET  /morse/stats        -> per-category/difficulty accuracy and current difficulty level
+  POST /morse/prewarm      -> render and cache every spoken answer in the background
 """
 
+import hashlib
 import json
 import random
 import re
+import shutil
 import subprocess
+import sys
+import threading
 import time
+import uuid
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,14 +43,17 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-WORKSPACE = Path("/Users/perryngordon/.openclaw/workspace/morse-trainer")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config  # noqa: E402
+
+WORKSPACE = Path(config._env("MORSE_WORKSPACE", "/opt/castapod/workspace/morse-trainer"))
 ITEMS_FILE = WORKSPACE / "items.json"
-WHISPER_MODEL = str(Path.home() / ".whisper-models" / "ggml-small.en.bin")
 STATS_FILE = WORKSPACE / "stats.json"
 PENDING_FILE = WORKSPACE / "pending.json"
 CLIPS_DIR = WORKSPACE / "clips"
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
-MATRIX_ROOM = "!SyerNuheCXnbdTNIEd:matrix.thefile.place"
+ANSWERS_DIR = WORKSPACE / "answers"
+MATRIX_ROOM = config._env("MORSE_MATRIX_ROOM", "")
+STATE_LOCK = threading.Lock()  # pending/stats files are read-modify-write
 
 CATEGORIES = ["letter", "abbreviation", "word", "sentence"]
 DIFFICULTIES = ["easy", "medium", "hard"]
@@ -166,35 +180,18 @@ def answers_match(expected: str, given: str) -> bool:
     return False
 
 
-_matrix_token_cache = {}
-
-
-def matrix_login():
-    if "token" in _matrix_token_cache:
-        return _matrix_token_cache["token"]
-    cfg = json.loads(OPENCLAW_CONFIG.read_text())["channels"]["matrix"]
-    body = json.dumps({
-        "type": "m.login.password",
-        "identifier": {"type": "m.id.user", "user": cfg["userId"].split(":")[0].lstrip("@")},
-        "password": cfg["password"],
-    }).encode()
-    req = urllib.request.Request(
-        f"{cfg['homeserver']}/_matrix/client/v3/login", data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        token = json.loads(resp.read())["access_token"]
-    _matrix_token_cache["token"] = token
-    _matrix_token_cache["homeserver"] = cfg["homeserver"]
-    return token
+def _matrix_ready(room_id):
+    if not (config.MATRIX_HOMESERVER and config.MATRIX_TOKEN and room_id):
+        raise RuntimeError("Matrix is not configured (MATRIX_HOMESERVER / MATRIX_TOKEN / "
+                           "MORSE_MATRIX_ROOM in /etc/castapod.env)")
+    return config.MATRIX_HOMESERVER.rstrip("/"), config.MATRIX_TOKEN
 
 
 def matrix_send_text(room_id: str, text: str):
-    token = matrix_login()
-    homeserver = _matrix_token_cache["homeserver"]
-    txn_id = f"morse-{abs(hash((room_id, text, time.time())))}"
+    homeserver, token = _matrix_ready(room_id)
     body = json.dumps({"msgtype": "m.text", "body": text}).encode()
-    url = f"{homeserver}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/send/m.room.message/{txn_id}"
+    url = (f"{homeserver}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}"
+           f"/send/m.room.message/morse-{uuid.uuid4().hex}")
     req = urllib.request.Request(url, data=body, method="PUT",
                                   headers={"Content-Type": "application/json",
                                            "Authorization": f"Bearer {token}"})
@@ -203,8 +200,7 @@ def matrix_send_text(room_id: str, text: str):
 
 
 def matrix_send_audio(room_id: str, wav_path: Path, body_text: str):
-    token = matrix_login()
-    homeserver = _matrix_token_cache["homeserver"]
+    homeserver, token = _matrix_ready(room_id)
     audio_bytes = wav_path.read_bytes()
     upload_url = (f"{homeserver}/_matrix/media/v3/upload"
                   f"?filename={urllib.parse.quote(wav_path.name)}")
@@ -220,8 +216,8 @@ def matrix_send_audio(room_id: str, wav_path: Path, body_text: str):
         "msgtype": "m.audio", "body": body_text, "url": mxc,
         "info": {"mimetype": "audio/wav", "size": len(audio_bytes), "duration": duration_ms},
     }).encode()
-    txn_id = f"morse-audio-{abs(hash((room_id, mxc)))}"
-    send_url = f"{homeserver}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/send/m.room.message/{txn_id}"
+    send_url = (f"{homeserver}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id, safe='')}"
+                f"/send/m.room.message/morse-audio-{uuid.uuid4().hex}")
     req = urllib.request.Request(send_url, data=body, method="PUT",
                                   headers={"Content-Type": "application/json",
                                            "Authorization": f"Bearer {token}"})
@@ -229,9 +225,9 @@ def matrix_send_audio(room_id: str, wav_path: Path, body_text: str):
         return json.loads(resp.read())
 
 
-CASTAPOD = Path("/Users/perryngordon/dev/castapod")
-VENV_PY = CASTAPOD / ".venv" / "bin" / "python"
-TTS_SCRIPT = CASTAPOD / "scripts" / "tts_qwen3_cli.py"
+VENV_PY = config.VENV_PY
+SCRIPTS = Path(__file__).resolve().parent
+TTS_SCRIPT = SCRIPTS / "tts_qwen3_cli.py"
 
 # Plain/neutral — the podcast pipeline's default "energetic host" instruct made even a bare
 # single letter come out dramatic and over-enunciated (closer to sounding out the phonetic
@@ -278,10 +274,9 @@ def qa_answer_audio(expected_text: str, wav_path: Path) -> bool:
     wav16 = wav_path.with_name(wav_path.stem + "_16k.wav")
     run(["ffmpeg", "-y", "-i", str(wav_path), "-ar", "16000", "-ac", "1",
          "-c:a", "pcm_s16le", str(wav16), "-loglevel", "error"])
-    transcript_base = wav_path.with_name(wav_path.stem + "_transcript")
-    run(["whisper-cli", "-m", WHISPER_MODEL, "-f", str(wav16),
-         "-otxt", "-of", str(transcript_base)], timeout=60)
-    transcript_path = Path(str(transcript_base) + ".txt")
+    transcript_path = wav_path.with_name(wav_path.stem + "_transcript.txt")
+    run([str(VENV_PY), str(SCRIPTS / "transcribe.py"), "--audio", str(wav16),
+         "--out", str(transcript_path)], timeout=600)
     transcript = transcript_path.read_text() if transcript_path.exists() else ""
     wav16.unlink(missing_ok=True)
     transcript_path.unlink(missing_ok=True)
@@ -298,28 +293,77 @@ def qa_answer_audio(expected_text: str, wav_path: Path) -> bool:
     return overlap >= 0.8
 
 
+def answer_texts(item: str, category: str) -> list:
+    """Every spoken form an item can take (bare item, plus a definition for abbreviations)."""
+    texts = [item]
+    if category == "abbreviation" and item in ABBREVIATION_DEFINITIONS:
+        texts.append(ABBREVIATION_DEFINITIONS[item])
+    return texts
+
+
+def cached_answer_path(text: str) -> Path:
+    key = hashlib.sha1(f"{text}\n{ANSWER_INSTRUCT}".encode()).hexdigest()[:16]
+    return ANSWERS_DIR / f"{key}.wav"
+
+
+def render_answer(text: str) -> bool:
+    """Render text into the answer cache; True if it passed QA (failed renders aren't
+    cached, so the next request tries again)."""
+    out = cached_answer_path(text)
+    if out.exists():
+        return True
+    ANSWERS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp.wav")
+    for attempt in range(2):
+        r = subprocess.run(
+            [str(VENV_PY), str(TTS_SCRIPT), "--text", text, "--instruct", ANSWER_INSTRUCT,
+             "--output", str(tmp)],
+            capture_output=True, text=True, timeout=1800,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"tts_qwen3_cli.py failed: {r.stderr[-1000:]}")
+        if qa_answer_audio(text, tmp):
+            tmp.rename(out)
+            return True
+    return False
+
+
 def synthesize_answer_voice(item: str, category: str, out_wav: Path):
     text = item
     if category == "abbreviation" and item in ABBREVIATION_DEFINITIONS and random.random() < 0.5:
         text = ABBREVIATION_DEFINITIONS[item]
+    if not render_answer(text) and text != item:
+        # The definition sentence failed QA twice — fall back to just the bare item,
+        # which is shorter and less likely to trip on a rare word.
+        text = item
+        render_answer(text)
+    cached = cached_answer_path(text)
+    if cached.exists():
+        shutil.copyfile(cached, out_wav)
+    else:
+        # Even the bare item failed QA twice: send the last render rather than blocking
+        # the whole training session over one item.
+        shutil.copyfile(cached.with_suffix(".tmp.wav"), out_wav)
 
-    for attempt in range(2):
-        r = subprocess.run(
-            [str(VENV_PY), str(TTS_SCRIPT), "--text", text, "--instruct", ANSWER_INSTRUCT,
-             "--output", str(out_wav)],
-            capture_output=True, text=True, timeout=300,
-        )
-        if r.returncode != 0:
-            raise RuntimeError(f"tts_qwen3_cli.py failed: {r.stderr[-1000:]}")
-        if qa_answer_audio(text, out_wav):
-            return
-        if text != item:
-            # The definition sentence failed QA twice — fall back to just the bare item,
-            # which is shorter and less likely to trip on a rare word.
-            text = item
 
-    # Last attempt already ran above; if it still failed QA there's nothing better to try —
-    # send what we have rather than blocking the whole training session over one item.
+PREWARM = {"running": False, "done": 0, "total": 0, "failed": []}
+
+
+def prewarm_all():
+    items = load_json(ITEMS_FILE, {})
+    texts = sorted({t for cat, levels in items.items() for pool in levels.values()
+                    for item in pool for t in answer_texts(item, cat)})
+    PREWARM.update(running=True, done=0, total=len(texts), failed=[])
+    try:
+        for t in texts:
+            try:
+                if not render_answer(t):
+                    PREWARM["failed"].append(t)
+            except Exception as e:
+                PREWARM["failed"].append(f"{t} ({e})")
+            PREWARM["done"] += 1
+    finally:
+        PREWARM["running"] = False
 
 
 def send_training_item(item: str, category: str, index: int, total: int):
@@ -355,22 +399,30 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length)) if length else {}
 
     def log_message(self, fmt, *args):
-        print(f"[morse_server] {self.address_string()} {fmt % args}")
+        print(f"[morse_server] {self.address_string()} {fmt % args}", flush=True)
 
     def do_GET(self):
         if self.path == "/morse/pending":
             return self._json(200, load_json(PENDING_FILE, []))
         if self.path == "/morse/stats":
             return self._json(200, load_json(STATS_FILE, default_stats()))
+        if self.path == "/morse/prewarm":
+            return self._json(200, PREWARM)
         self._json(404, {"error": "not found"})
 
     def do_POST(self):
         body = self._read_body()
         try:
             if self.path == "/morse/quiz":
-                return self._json(200, self.send_quiz(body))
+                with STATE_LOCK:
+                    return self._json(200, self.send_quiz(body))
             if self.path == "/morse/quiz/grade":
-                return self._json(200, self.grade(body))
+                with STATE_LOCK:
+                    return self._json(200, self.grade(body))
+            if self.path == "/morse/prewarm":
+                if not PREWARM["running"]:
+                    threading.Thread(target=prewarm_all, daemon=True).start()
+                return self._json(202, {"started": True})
             if self.path == "/morse/train":
                 return self._json(200, self.send_training(body))
             self._json(404, {"error": "not found"})
@@ -466,7 +518,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    port = 8766
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"morse_server listening on http://127.0.0.1:{port}")
+    port = int(config._env("MORSE_PORT", "8766"))
+    server = ThreadingHTTPServer((config.BIND, port), Handler)
+    print(f"morse_server listening on http://{config.BIND}:{port}", flush=True)
     server.serve_forever()
