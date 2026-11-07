@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Local HTTP API for the podcast production pipeline.
+"""HTTP API for the podcast production pipeline (pve CT 216, Linux).
 
-Runs on the host Mac (not in Docker) because it needs mlx-audio, whisper.cpp,
-ffmpeg, the OpenClaw CLI, and the Nextcloud FileProvider mount — none of which
-are reachable from inside n8n's container. n8n calls this over HTTP via
-host.docker.internal.
+Ported from the Mac mini version (see the mac-snapshot commit). Changes for Linux:
+Qwen3-TTS on CPU via qwen_tts, Whisper via transformers, Brave and OpenAI image API
+called directly (no OpenClaw), LM Studio reached over the network (no `lms` CLI), and
+publishing to the podcast.thefile.place bucket instead of a Nextcloud share. Settings
+live in config.py / /etc/castapod.env. n8n (CT 203) and the Matrix bot (CT 204) call this.
+
+Long jobs (produce-full, recipes, how-tos, show creation) run one at a time. Send
+{"async": true} to get an immediate 202 with a job id; the job reports to Matrix itself
+when it finishes. Without it the request waits for the result (n8n uses that).
 
 Endpoints (all POST unless noted):
   GET  /episodes/next            -> {"episode": 2, "title": "...", "done": false}
@@ -17,6 +22,9 @@ Endpoints (all POST unless noted):
   /episodes/<n>/notify             -> post status to the Matrix room
   /recipes/produce                 -> one recipe -> one full episode (season), immediately
   /howto/produce                   -> one how-to topic -> one full episode (season), immediately
+  /shows/create                    -> draft a new curriculum/fiction show (outline only)
+  /ambient/next                    -> content for the e-paper display
+  GET /shows, /shows/<slug>/next, /status, /jobs/<id>
 """
 
 import base64
@@ -24,18 +32,26 @@ import json
 import random
 import re
 import subprocess
+import sys
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from xml.sax.saxutils import escape
 
-OPENCLAW_CONFIG = Path.home() / ".openclaw" / "openclaw.json"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config  # noqa: E402
+import generate_feed  # noqa: E402
+import generate_recipe_feed  # noqa: E402
 
-CASTAPOD = Path("/Users/perryngordon/dev/castapod")
-VENV_PY = CASTAPOD / ".venv" / "bin" / "python"
-WORKSPACE = Path("/Users/perryngordon/.openclaw/workspace/podcast-agent")
+CASTAPOD = config.CASTAPOD
+VENV_PY = config.VENV_PY
+SCRIPTS = Path(__file__).resolve().parent
+WORKSPACE = config.WORKSPACE
 EPISODES_DIR = WORKSPACE / "episodes"
 CHAPTER_0 = WORKSPACE / "CHAPTER_0.md"
 FEEDBACK_FILE = WORKSPACE / "feedback.md"
@@ -56,7 +72,7 @@ HIDDEN_SKELETON_SHOW = {
     "category": "Education",
     "guid_prefix": "hidden-skeleton",
     "genre": "Linguistics / AI / Language",
-    "feed_filename": "podcast.xml",
+    "feed_filename": "hidden-skeleton.xml",
     "topic_hint": "linguistics",
     "content_type": "academic",
     "research_mode": "full",
@@ -94,14 +110,13 @@ def list_custom_shows() -> list:
             meta = json.loads(meta_path.read_text())
             out.append({"slug": d.name, "title": meta["title"], "description": meta.get("description", "")})
     return out
-NEXTCLOUD_PUBLIC = Path(
-    "/Users/perryngordon/Library/CloudStorage/"
-    "Nextcloud-nextcloud.thefile.place-Perryn/podcasts/public"
-)
-SHARE_BASE_URL = "https://nextcloud.thefile.place/public.php/dav/files/JHQSikjJzfArqPm"
-MATRIX_ROOM = "!SyerNuheCXnbdTNIEd:matrix.thefile.place"
-LM_STUDIO_URL = "http://localhost:1234/v1/chat/completions"
-LM_STUDIO_MODEL = "google/gemma-4-12b-qat"
+
+# Public files live in the podcast bucket behind https://podcast.thefile.place: one folder
+# per show (named for its guid_prefix) plus "recipes/" and "howtos/"; feeds sit at the top.
+SHARE_BASE_URL = config.PUBLIC_BASE_URL
+MATRIX_ROOM = config.MATRIX_ROOM
+LM_STUDIO_URL = config.LM_STUDIO_URL
+LM_STUDIO_MODEL = config.LM_STUDIO_MODEL
 
 # --- Recipe show: on-demand, fixed-template, whole-episode-at-once ---
 RECIPES_DIR = WORKSPACE / "recipes"
@@ -138,7 +153,6 @@ HOWTO_CHAPTERS = [
     "Preparation",
     "Step-by-Step Process",
 ]
-WHISPER_MODEL = str(Path.home() / ".whisper-models" / "ggml-small.en.bin")
 
 
 def ep_dir(show: dict, n: int) -> Path:
@@ -196,11 +210,12 @@ def qa_check_text_audio(script_text: str, wav_path: Path, out_dir: Path, prefix:
     wav16 = out_dir / f"{prefix}_16k.wav"
     run(["ffmpeg", "-y", "-i", str(wav_path), "-ar", "16000", "-ac", "1",
          "-c:a", "pcm_s16le", str(wav16), "-loglevel", "error"])
-    transcript_base = out_dir / f"{prefix}_transcript"
-    run(["whisper-cli", "-m", WHISPER_MODEL, "-f", str(wav16),
-         "-otxt", "-of", str(transcript_base)], timeout=300)
     transcript_path = out_dir / f"{prefix}_transcript.txt"
-    transcript_text = transcript_path.read_text() if transcript_path.exists() else ""
+    r = run([str(VENV_PY), str(SCRIPTS / "transcribe.py"),
+             "--audio", str(wav16), "--out", str(transcript_path)], timeout=3600)
+    if r.returncode != 0:
+        raise RuntimeError(f"transcription failed: {r.stderr[-1500:]}")
+    transcript_text = transcript_path.read_text()
 
     def normalize(t):
         return t.replace("’", "'").replace("‘", "'")
@@ -268,8 +283,8 @@ def find_unspeakable_notation(text: str) -> list:
 
 
 def render_single_section(text: str, out_wav: Path):
-    r = run([str(VENV_PY), str(CASTAPOD / "scripts" / "tts_qwen3_cli.py"),
-             "--text", text, "--output", str(out_wav)], timeout=300)
+    r = run([str(VENV_PY), str(SCRIPTS / "tts_qwen3_cli.py"),
+             "--text", text, "--output", str(out_wav)], timeout=3 * 3600)
     if r.returncode != 0:
         raise RuntimeError(f"tts_qwen3_cli.py failed: {r.stderr[-1000:]}")
 
@@ -316,48 +331,32 @@ def lm_studio_complete(
 ) -> str:
     # google/gemma-4-12b-qat is a reasoning model: it spends an unpredictable chunk of
     # max_tokens on reasoning_content before emitting the actual answer, so this needs
-    # real headroom and a generous timeout, or content can come back empty. For simple,
-    # non-reasoning tasks (e.g. a dad joke), pass a plain instruct model instead - no
-    # reasoning overhead to budget for, and a smaller model is strictly lighter on
-    # memory than gemma, never heavier.
+    # real headroom and a generous timeout, or content can come back empty.
     #
-    # Loaded/unloaded around each call rather than kept resident: gemma (7GB weights,
-    # 12B reasoning model) and the chat model (llama-3.2-3b-instruct, always loaded for
-    # OpenClaw) both being loaded simultaneously on this 24GB Mac mini repeatedly caused
-    # kernel panics (watchdog timeout from wired-memory exhaustion) even with bounded
-    # per-model context/parallel settings — see castapod project memory, 2026-09-13.
-    # Never assume a model is already loaded; load fresh, and always unload after, even
-    # on error - applies regardless of which model this call uses.
-    lms_bin = str(Path.home() / ".lmstudio" / "bin" / "lms")
-    # Unload every loaded model first (not just the one we're about to use) - something
-    # else (the chat agent) may have a different model resident, and the kernel-panic
-    # history above is about *any* second model being loaded alongside this one.
-    subprocess.run([lms_bin, "unload", "--all"], capture_output=True, timeout=30)
-    subprocess.run(
-        [lms_bin, "load", model, "-c", str(context_length), "--parallel", "1", "-y"],
-        check=True, capture_output=True, timeout=120,
+    # On the Mac this loaded/unloaded models with the `lms` CLI around each call, because
+    # gemma plus a second model (llama-3.2-3b for OpenClaw chat) resident together caused
+    # kernel panics on the 24 GB Mac mini (2026-09-13). From pve there is no `lms` CLI, so
+    # instead EVERYTHING uses the one model (gemma) — the Matrix bot uses it too — and
+    # LM Studio's just-in-time loading keeps only that model resident. context_length is
+    # kept in the signature for compatibility but no longer used.
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.8,
+    }).encode()
+    req = urllib.request.Request(
+        LM_STUDIO_URL, data=body, headers={"Content-Type": "application/json"}
     )
-    try:
-        body = json.dumps({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens,
-            "temperature": 0.8,
-        }).encode()
-        req = urllib.request.Request(
-            LM_STUDIO_URL, data=body, headers={"Content-Type": "application/json"}
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        data = json.loads(resp.read())
+    content = data["choices"][0]["message"]["content"]
+    if not content.strip():
+        raise RuntimeError(
+            f"LM Studio returned empty content (finish_reason={data['choices'][0].get('finish_reason')}) "
+            "— likely ran out of max_tokens during reasoning before producing output."
         )
-        with urllib.request.urlopen(req, timeout=480) as resp:
-            data = json.loads(resp.read())
-        content = data["choices"][0]["message"]["content"]
-        if not content.strip():
-            raise RuntimeError(
-                f"LM Studio returned empty content (finish_reason={data['choices'][0].get('finish_reason')}) "
-                "— likely ran out of max_tokens during reasoning before producing output."
-            )
-        return content
-    finally:
-        subprocess.run([lms_bin, "unload", model], capture_output=True, timeout=30)
+    return content
 
 
 def strip_search_wrapper(text: str) -> str:
@@ -365,20 +364,24 @@ def strip_search_wrapper(text: str) -> str:
 
 
 def research_topic(title: str, brief: str, domain_hint: str = "") -> str:
-    query = f"{title} {brief} {domain_hint}".strip()
-    r = run(["openclaw", "infer", "web", "search", "--query", query, "--limit", "4", "--json"],
-            timeout=60)
-    if r.returncode != 0:
+    """Brave Search API directly (the Mac went through `openclaw infer web search`)."""
+    if not config.BRAVE_API_KEY:
         return ""
+    query = f"{title} {brief} {domain_hint}".strip()[:380]
+    url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode(
+        {"q": query, "count": 4})
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/json", "X-Subscription-Token": config.BRAVE_API_KEY})
     try:
-        data = json.loads(r.stdout)
-        results = data["outputs"][0]["result"]["results"]
-    except Exception:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            results = json.loads(resp.read()).get("web", {}).get("results", [])
+    except Exception as e:
+        print(f"[research] Brave search failed: {e}", flush=True)
         return ""
     notes = []
     for item in results[:4]:
-        title_clean = strip_search_wrapper(item.get("title", ""))
-        snippet = " ".join(strip_search_wrapper(s) for s in item.get("snippets", [])[:1])
+        title_clean = strip_search_wrapper(re.sub(r"<[^>]+>", "", item.get("title", "")))
+        snippet = strip_search_wrapper(re.sub(r"<[^>]+>", "", item.get("description", "")))
         if title_clean or snippet:
             notes.append(f"- {title_clean}: {snippet}")
     return "\n".join(notes)
@@ -561,41 +564,20 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=kw.pop("timeout", 600), **kw)
 
 
-_matrix_token_cache = {}
-
-
-def matrix_login():
-    if "token" in _matrix_token_cache:
-        return _matrix_token_cache["token"]
-    cfg = json.loads(OPENCLAW_CONFIG.read_text())["channels"]["matrix"]
-    body = json.dumps({
-        "type": "m.login.password",
-        "identifier": {"type": "m.id.user", "user": cfg["userId"].split(":")[0].lstrip("@")},
-        "password": cfg["password"],
-    }).encode()
-    req = urllib.request.Request(
-        f"{cfg['homeserver']}/_matrix/client/v3/login", data=body,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        token = json.loads(resp.read())["access_token"]
-    _matrix_token_cache["token"] = token
-    _matrix_token_cache["homeserver"] = cfg["homeserver"]
-    return token
-
-
 def matrix_send_text(room_id: str, text: str):
-    """Send a plain m.text message directly via the Matrix API — bypassing openclaw's CLI,
-    which attaches an unwanted (and non-functional) voice-note companion to every message
-    sent through it for reasons that don't trace to any loggable code path or config flag."""
-    token = matrix_login()
-    homeserver = _matrix_token_cache["homeserver"]
-    txn_id = f"castapod-{abs(hash((room_id, text, len(text))))}"
-    body = json.dumps({"msgtype": "m.text", "body": text}).encode()
-    url = f"{homeserver}/_matrix/client/v3/rooms/{urllib.parse.quote(room_id)}/send/m.room.message/{txn_id}"
+    """Send a plain m.text message via the Matrix client API, as the castapod sender
+    configured in /etc/castapod.env (MATRIX_HOMESERVER / MATRIX_TOKEN / MATRIX_ROOM).
+    Without that configuration the message is only logged, so production never fails
+    just because notifications aren't set up."""
+    room_id = room_id or config.MATRIX_ROOM
+    if not (config.MATRIX_HOMESERVER and config.MATRIX_TOKEN and room_id):
+        print(f"[notify] Matrix not configured; message was: {text}", flush=True)
+        return {"event_id": None, "skipped": True}
+    url = (f"{config.MATRIX_HOMESERVER.rstrip('/')}/_matrix/client/v3/rooms/"
+           f"{urllib.parse.quote(room_id, safe='')}/send/m.room.message/castapod-{uuid.uuid4().hex}")
     req = urllib.request.Request(
-        url, data=body, method="PUT",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        url, data=json.dumps({"msgtype": "m.text", "body": text}).encode(), method="PUT",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {config.MATRIX_TOKEN}"},
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read())
@@ -619,22 +601,34 @@ WILDLIFE_SUBJECTS = [
 
 
 def generate_ai_image(prompt: str) -> str:
-    """Generate an image via the local image provider, return base64-encoded PNG bytes."""
-    tmp_path = Path("/tmp") / f"ambient_{uuid.uuid4().hex}.png"
-    try:
-        r = run(["openclaw", "infer", "image", "generate", "--prompt", prompt,
-                 "--size", "1024x1024", "--output", str(tmp_path)], timeout=180)
-        if r.returncode != 0:
-            raise RuntimeError(f"image generation failed: {r.stdout[-500:]} {r.stderr[-500:]}")
-        return base64.b64encode(tmp_path.read_bytes()).decode()
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    """Generate an image with the OpenAI image API; return base64-encoded PNG bytes.
+    (The Mac went through `openclaw infer image generate`, which used the same API.)"""
+    if not config.OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY is not set")
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/images/generations",
+        data=json.dumps({"model": config.OPENAI_IMAGE_MODEL, "prompt": prompt,
+                         "size": "1024x1024", "n": 1}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {config.OPENAI_API_KEY}"},
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(resp.read())["data"][0]["b64_json"]
+
+
+def generate_image_file(prompt: str, out_path: Path):
+    out_path.write_bytes(base64.b64decode(generate_ai_image(prompt)))
 
 
 def fetch_real_quote() -> dict:
     req = urllib.request.Request("https://zenquotes.io/api/random")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read())[0]
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read())[0]
+    except Exception as e:
+        # zenquotes is sometimes slow; a dad joke is a fine stand-in for one rotation.
+        print(f"[ambient] quote fetch failed ({e}); using a dad joke instead", flush=True)
+        return generate_dad_joke()
     return {"type": "text", "title": "Quote", "text": f"{data['q']}\n\n— {data['a']}"}
 
 
@@ -643,9 +637,8 @@ def generate_dad_joke() -> dict:
         "Write one short, original, family-friendly dad joke. Output ONLY the joke "
         "text, no preamble, no surrounding quotation marks, one or two lines max."
     )
-    text = lm_studio_complete(
-        prompt, max_tokens=300, model="llama-3.2-3b-instruct", context_length=8192
-    ).strip()
+    # gemma reasons before answering; give it room (3000 tokens wasn't enough).
+    text = lm_studio_complete(prompt, max_tokens=8000).strip()
     return {"type": "text", "title": "Dad Joke", "text": text}
 
 
@@ -675,6 +668,85 @@ AMBIENT_GENERATORS = {
 }
 
 
+def bucket_name() -> str:
+    m = re.search(r"^BUCKET=(.+)$", config.S3_KEY_FILE.read_text(), re.MULTILINE)
+    return m.group(1).strip()
+
+
+def upload(local: Path, remote: str):
+    """Copy one file to the public podcast bucket (public-read) via pod-rclone."""
+    r = run([config.POD_RCLONE, "copyto", "--retries", "3", str(local),
+             f"pod:{bucket_name()}/{remote}"], timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"upload of {local.name} failed: {r.stderr[-1000:]}")
+
+
+def all_feeds() -> list:
+    """(title, description, feed file name) for every feed that exists locally."""
+    feeds = []
+    shows = [HIDDEN_SKELETON_SHOW] + [custom_show(s["slug"]) for s in list_custom_shows()]
+    for show in shows:
+        if (show["episodes_dir"] / show["feed_filename"]).exists():
+            feeds.append((show["series_title"], show["series_description"], show["feed_filename"]))
+    if (RECIPES_DIR / "recipes.xml").exists():
+        feeds.append((RECIPE_SERIES_TITLE, RECIPE_SERIES_DESCRIPTION, "recipes.xml"))
+    if (HOWTOS_DIR / "howtos.xml").exists():
+        feeds.append((HOWTO_SERIES_TITLE, HOWTO_SERIES_DESCRIPTION, "howtos.xml"))
+    return feeds
+
+
+def publish_index():
+    """Upload a small index.html listing every show's feed (podcast.thefile.place/)."""
+    rows = "\n".join(
+        f'<li><a href="{escape(SHARE_BASE_URL)}/{escape(f)}"><b>{escape(t)}</b></a><br>'
+        f'<small>{escape(d)}</small><br><code>{escape(SHARE_BASE_URL)}/{escape(f)}</code></li>'
+        for t, d, f in all_feeds())
+    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Podcasts</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem;
+line-height:1.5;color:#222;background:#fafafa}}li{{margin:0 0 1.2rem}}code{{font-size:.85em;
+word-break:break-all;color:#555}}@media (prefers-color-scheme:dark){{body{{background:#161616;
+color:#ddd}}a{{color:#8ab4f8}}code{{color:#aaa}}}}</style></head><body><h1>Podcasts</h1>
+<p>Copy a feed address into your podcast app (Add by URL / RSS).</p><ul>
+{rows}
+</ul></body></html>
+"""
+    path = WORKSPACE / "index.html"
+    path.write_text(html, encoding="utf-8")
+    upload(path, "index.html")
+
+
+BUSY = threading.Lock()
+JOBS = {}
+CURRENT_JOB = {"id": None}
+
+
+def republish_all():
+    """Upload every show's feed and files (used once after moving from the Mac)."""
+    out = {}
+    h = Handler.__new__(Handler)  # stage methods don't use request state
+    for show in [HIDDEN_SKELETON_SHOW] + [custom_show(x["slug"]) for x in list_custom_shows()]:
+        eps = sorted(p for p in show["episodes_dir"].glob("ep*") if list(p.glob("*_final.mp3")))
+        if eps:
+            r = h.stage_publish(show, int(eps[-1].name[2:]), {"all": True})
+            out[show["series_title"]] = len(r["uploaded"])
+    for kind, d_const, feed, title_c, desc_c, extra in (
+        ("recipes", RECIPES_DIR, "recipes.xml", RECIPE_SERIES_TITLE, RECIPE_SERIES_DESCRIPTION, {}),
+        ("howtos", HOWTOS_DIR, "howtos.xml", HOWTO_SERIES_TITLE, HOWTO_SERIES_DESCRIPTION,
+         {"category": "Education", "guid_prefix": "howto-ch0"}),
+    ):
+        if d_const.exists() and list(d_const.glob("*/*_final.mp3")):
+            ups = generate_recipe_feed.build_recipe_feed(
+                d_const, f"{SHARE_BASE_URL}/{kind}", f"{SHARE_BASE_URL}/{feed}",
+                d_const / feed, title_c, desc_c, **extra)
+            for local, name in ups:
+                upload(local, f"{kind}/{name}")
+            upload(d_const / feed, feed)
+            out[title_c] = len(ups)
+    publish_index()
+    return {"published": out, "index": f"{SHARE_BASE_URL}/"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, status, payload):
         body = json.dumps(payload, indent=2).encode()
@@ -694,13 +766,20 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def log_message(self, fmt, *args):
-        print(f"[production_server] {self.address_string()} {fmt % args}")
+        print(f"[production_server] {self.address_string()} {fmt % args}", flush=True)
 
     def do_GET(self):
         if self.path == "/episodes/next":
             return self._json(200, next_episode(HIDDEN_SKELETON_SHOW))
         if self.path == "/shows":
             return self._json(200, {"shows": list_custom_shows()})
+        if self.path == "/status":
+            return self._json(200, {"busy": BUSY.locked(), "current": CURRENT_JOB.get("id"),
+                                    "job": JOBS.get(CURRENT_JOB.get("id"))})
+        m = re.match(r"^/jobs/([0-9a-f]+)$", self.path)
+        if m:
+            job = JOBS.get(m.group(1))
+            return self._json(200 if job else 404, job or {"error": "no such job"})
         m = re.match(r"^/shows/([a-z0-9-]+)/next$", self.path)
         if m:
             try:
@@ -711,22 +790,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._read_body()
-        if self.path == "/recipes/produce":
-            try:
-                return self._json(200, self.stage_recipe_produce(body))
-            except Exception as e:
-                return self._json(500, {"error": str(e)})
-        if self.path == "/howto/produce":
-            try:
-                return self._json(200, self.stage_howto_produce(body))
-            except Exception as e:
-                return self._json(500, {"error": str(e)})
-        if self.path == "/shows/create":
-            try:
-                return self._json(200, self.stage_show_create(body))
-            except Exception as e:
-                return self._json(500, {"error": str(e)})
         if self.path == "/ambient/next":
+            # Quick and independent of production jobs, so it never waits on the lock.
             try:
                 kind = body.get("kind") or random.choice(list(AMBIENT_GENERATORS))
                 if kind not in AMBIENT_GENERATORS:
@@ -736,6 +801,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, result)
             except Exception as e:
                 return self._json(500, {"error": str(e)})
+
+        if self.path == "/recipes/produce":
+            return self._run_job("recipe: " + str(body.get("recipe", "")), body,
+                                 lambda: self.stage_recipe_produce(body))
+        if self.path == "/howto/produce":
+            return self._run_job("how-to: " + str(body.get("topic", "")), body,
+                                 lambda: self.stage_howto_produce(body))
+        if self.path == "/shows/create":
+            return self._run_job("new show: " + str(body.get("title", "")), body,
+                                 lambda: self.stage_show_create(body))
+        if self.path == "/publish-all":
+            return self._run_job("republish everything", body, republish_all)
 
         m = re.match(r"^/episodes/(\d+)/(research|script|audio|qa|cover|finalize|publish|notify|produce-full)$", self.path)
         if m:
@@ -752,11 +829,44 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(500, {"error": str(e)})
             n, stage = int(m.group(2)), m.group(3).replace("-", "_")
 
-        try:
-            result = getattr(self, f"stage_{stage}")(show, n, body)
-            self._json(200, result)
-        except Exception as e:
-            self._json(500, {"error": str(e)})
+        label = f"{show['series_title']} episode {n}: {stage.replace('_', '-')}"
+        return self._run_job(label, body, lambda: getattr(self, f"stage_{stage}")(show, n, body))
+
+    def _run_job(self, label, body, fn):
+        """One long job at a time. {"async": true} -> 202 now, job runs in the background
+        (it posts to Matrix itself when done); otherwise wait for the result."""
+        if not BUSY.acquire(blocking=False):
+            return self._json(409, {"error": "busy", "current": JOBS.get(CURRENT_JOB.get("id"))})
+        job_id = uuid.uuid4().hex[:12]
+        JOBS[job_id] = {"id": job_id, "label": label, "state": "running",
+                        "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+        CURRENT_JOB["id"] = job_id
+
+        def work():
+            try:
+                JOBS[job_id]["result"] = fn()
+                JOBS[job_id]["state"] = "done"
+            except Exception as e:
+                print(f"[production_server] job {job_id} ({label}) failed: {e}", flush=True)
+                JOBS[job_id].update(state="failed", error=str(e))
+                if body.get("async"):
+                    try:
+                        matrix_send_text(MATRIX_ROOM, f"❌ {label} failed: {str(e)[:500]}")
+                    except Exception:
+                        pass
+            finally:
+                JOBS[job_id]["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                CURRENT_JOB["id"] = None
+                BUSY.release()
+
+        if body.get("async"):
+            threading.Thread(target=work, daemon=True).start()
+            return self._json(202, {"accepted": True, "job": job_id, "label": label})
+        work()
+        job = JOBS[job_id]
+        if job["state"] == "done":
+            return self._json(200, job["result"])
+        return self._json(500, {"error": job.get("error", "failed")})
 
     # --- stages ---
 
@@ -795,12 +905,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def stage_audio(self, show, n, body):
         d = ep_dir(show, n)
-        r = run([str(VENV_PY), str(CASTAPOD / "scripts" / "produce_episode.py"),
-                 "--script", str(d / "script.md"), "--out-dir", str(d)], timeout=900)
+        log_path = d / "tts.log"
+        with log_path.open("w") as f:
+            r = subprocess.run([str(VENV_PY), str(SCRIPTS / "produce_episode.py"),
+                                "--script", str(d / "script.md"), "--out-dir", str(d)],
+                               stdout=f, stderr=subprocess.STDOUT, text=True, timeout=8 * 3600)
+        tail = log_path.read_text()[-2000:]
         if r.returncode != 0:
-            raise RuntimeError(f"produce_episode.py failed: {r.stderr[-2000:]}")
+            raise RuntimeError(f"produce_episode.py failed: {tail}")
         chapters = json.loads((d / "chapters.json").read_text())
-        return {"episode": n, "chapters": chapters, "stdout_tail": r.stdout[-500:]}
+        return {"episode": n, "chapters": chapters, "stdout_tail": tail[-500:]}
 
     def stage_qa(self, show, n, body):
         d = ep_dir(show, n)
@@ -824,10 +938,7 @@ class Handler(BaseHTTPRequestHandler):
             "skeletons, brains, or sci-fi motifs, no embedded text, square composition."
         )
         cover_path = d / f"episode{n}_cover.png"
-        r = run(["openclaw", "infer", "image", "generate", "--prompt", prompt,
-                 "--size", "1024x1024", "--output", str(cover_path)], timeout=180)
-        if r.returncode != 0:
-            raise RuntimeError(f"cover art generation failed: {r.stdout[-1000:]} {r.stderr[-1000:]}")
+        generate_image_file(prompt, cover_path)
         return {"episode": n, "cover_path": str(cover_path)}
 
     def stage_finalize(self, show, n, body):
@@ -852,26 +963,12 @@ class Handler(BaseHTTPRequestHandler):
         return {"episode": n, "final_path": str(out), "size_bytes": out.stat().st_size}
 
     def stage_publish(self, show, n, body):
+        """Regenerate the show's feed and upload to the bucket: this episode's files (or
+        every episode with {"all": true}), then the feed last, so the feed never points at
+        a file that isn't there yet. Each show has its own folder (its guid_prefix) — the
+        Mac learned the hard way that shows sharing one flat folder overwrite each other's
+        identically-numbered episode files."""
         d = ep_dir(show, n)
-        mp3_src = d / f"episode{n}_final.mp3"
-        cover_src = d / f"episode{n}_cover.png"
-        if not cover_src.exists():
-            # episode 1 predates the episode-numbered cover naming convention
-            cover_src = d / "cover.png"
-        # Every curriculum-style show used the exact same generic "episode{n}_final.mp3" /
-        # "episode{n}_cover.png" names written into one shared flat folder — so any two shows
-        # with an overlapping episode number silently overwrote each other's audio. Confirmed
-        # live: The Hidden Skeleton's episodes 1-13 got clobbered by The Integrity Layer's and
-        # then Math Series Deep-Dive's identically-numbered episodes. Each show now gets its
-        # own subfolder (named for its guid_prefix, already unique per show) so this can't
-        # recur, which also happens to be exactly the flat-folder-per-podcast layout an
-        # external tool like Audiobookshelf expects.
-        show_public_dir = NEXTCLOUD_PUBLIC / show["guid_prefix"]
-        show_public_dir.mkdir(parents=True, exist_ok=True)
-        (show_public_dir / mp3_src.name).write_bytes(mp3_src.read_bytes())
-        (show_public_dir / cover_src.name).write_bytes(cover_src.read_bytes())
-
-        # metadata.md required by generate_feed.py
         meta = d / "metadata.md"
         if not meta.exists():
             meta.write_text(
@@ -879,26 +976,22 @@ class Handler(BaseHTTPRequestHandler):
                 f"**Description:** {body.get('description', '')}\n"
             )
         feed_filename = show["feed_filename"]
-        show_base_url = f"{SHARE_BASE_URL}/{show['guid_prefix']}"
-        # generate_feed.py expects *_final.mp3 and *cover*.png inside each ep dir; ensure names line up
-        run([str(VENV_PY), str(CASTAPOD / "scripts" / "generate_feed.py"),
-             "--episodes-dir", str(show["episodes_dir"]),
-             "--base-url", show_base_url,
-             "--feed-url", f"{SHARE_BASE_URL}/{feed_filename}",
-             "--out", str(show["episodes_dir"] / feed_filename),
-             "--series-title", show["series_title"],
-             "--series-description", show["series_description"],
-             "--category", show["category"],
-             "--guid-prefix", show["guid_prefix"]], timeout=60)
-        feed_src = show["episodes_dir"] / feed_filename
-        (NEXTCLOUD_PUBLIC / feed_filename).write_bytes(feed_src.read_bytes())
-        # Only exists now that generate_feed.py above has (re)written it for this episode —
-        # nothing was ever copying this to the public folder, so every podcast:chapters link
-        # 404'd regardless of the collision fix.
-        chapters_src = d / f"podcast_chapters_ep{n:02d}.json"
-        if chapters_src.exists():
-            (show_public_dir / chapters_src.name).write_bytes(chapters_src.read_bytes())
-        return {"episode": n, "published": True, "feed_url": f"{SHARE_BASE_URL}/{feed_filename}"}
+        folder = show["guid_prefix"]
+        feed_path = show["episodes_dir"] / feed_filename
+        uploads = generate_feed.build_feed(
+            show["episodes_dir"], f"{SHARE_BASE_URL}/{folder}", f"{SHARE_BASE_URL}/{feed_filename}",
+            feed_path, series_title=show["series_title"],
+            series_description=show["series_description"], category=show["category"],
+            guid_prefix=show["guid_prefix"])
+        if not body.get("all"):
+            mine = {f"episode{n}_final.mp3", f"episode{n}_cover.png", f"podcast_chapters_ep{n:02d}.json"}
+            uploads = [u for u in uploads if u[1] in mine]
+        for local, name in uploads:
+            upload(local, f"{folder}/{name}")
+        upload(feed_path, feed_filename)
+        publish_index()
+        return {"episode": n, "published": True, "uploaded": [u[1] for u in uploads],
+                "feed_url": f"{SHARE_BASE_URL}/{feed_filename}"}
 
     def stage_produce_full(self, show, n, body):
         """Full pipeline for one episode, with a bounded QA retry and a review-escalation
@@ -1110,8 +1203,8 @@ episode titles concrete and specific, not generic."""
 
         section_bodies = parse_sections(script_path)
         if not (d / "sections.json").exists() or body.get("force_new_script"):
-            r = run([str(VENV_PY), str(CASTAPOD / "scripts" / "produce_episode.py"),
-                     "--script", str(script_path), "--out-dir", str(d), "--split"], timeout=1800)
+            r = run([str(VENV_PY), str(SCRIPTS / "produce_episode.py"),
+                     "--script", str(script_path), "--out-dir", str(d), "--split"], timeout=12 * 3600)
             if r.returncode != 0:
                 raise RuntimeError(f"produce_episode.py --split failed: {r.stderr[-2000:]}")
         sections = json.loads((d / "sections.json").read_text())
@@ -1150,10 +1243,7 @@ episode titles concrete and specific, not generic."""
                 f"{recipe}. Clean modern food-media style, no text, square composition, "
                 f"inviting and simple rather than photorealistic."
             )
-            r = run(["openclaw", "infer", "image", "generate", "--prompt", prompt,
-                     "--size", "1024x1024", "--output", str(cover_path)], timeout=180)
-            if r.returncode != 0:
-                raise RuntimeError(f"cover art generation failed: {r.stdout[-1000:]} {r.stderr[-1000:]}")
+            generate_image_file(prompt, cover_path)
         log["steps"].append({"step": "cover", "cover_path": str(cover_path)})
 
         finalized = []
@@ -1177,22 +1267,16 @@ episode titles concrete and specific, not generic."""
             finalized.append({"index": idx, "title": item_title, "final_path": str(final_path)})
         log["steps"].append({"step": "finalize", "finalized": finalized})
 
-        NEXTCLOUD_PUBLIC.mkdir(parents=True, exist_ok=True)
-        for sec in finalized:
-            fp = Path(sec["final_path"])
-            (NEXTCLOUD_PUBLIC / fp.name).write_bytes(fp.read_bytes())
-        (NEXTCLOUD_PUBLIC / cover_path.name).write_bytes(cover_path.read_bytes())
         meta = d / "metadata.md"
         meta.write_text(f"**Title:** {recipe}\n**Season:** {season}\n")
-
-        run([str(VENV_PY), str(CASTAPOD / "scripts" / "generate_recipe_feed.py"),
-             "--recipes-dir", str(RECIPES_DIR),
-             "--base-url", SHARE_BASE_URL,
-             "--feed-url", f"{SHARE_BASE_URL}/recipes.xml",
-             "--out", str(RECIPES_DIR / "recipes.xml"),
-             "--series-title", RECIPE_SERIES_TITLE,
-             "--series-description", RECIPE_SERIES_DESCRIPTION], timeout=60)
-        (NEXTCLOUD_PUBLIC / "recipes.xml").write_bytes((RECIPES_DIR / "recipes.xml").read_bytes())
+        uploads = generate_recipe_feed.build_recipe_feed(
+            RECIPES_DIR, f"{SHARE_BASE_URL}/recipes", f"{SHARE_BASE_URL}/recipes.xml",
+            RECIPES_DIR / "recipes.xml", RECIPE_SERIES_TITLE, RECIPE_SERIES_DESCRIPTION)
+        for local, name in uploads:
+            if local.parent == d:
+                upload(local, f"recipes/{name}")
+        upload(RECIPES_DIR / "recipes.xml", "recipes.xml")
+        publish_index()
         log["steps"].append({"step": "publish", "feed_url": f"{SHARE_BASE_URL}/recipes.xml"})
 
         failed_note = (f" ({len(failed)} section(s) — {', '.join(s['title'] for s in failed)} — "
@@ -1229,8 +1313,8 @@ episode titles concrete and specific, not generic."""
 
         section_bodies = parse_sections(script_path)
         if not (d / "sections.json").exists() or body.get("force_new_script"):
-            r = run([str(VENV_PY), str(CASTAPOD / "scripts" / "produce_episode.py"),
-                     "--script", str(script_path), "--out-dir", str(d), "--split"], timeout=1800)
+            r = run([str(VENV_PY), str(SCRIPTS / "produce_episode.py"),
+                     "--script", str(script_path), "--out-dir", str(d), "--split"], timeout=12 * 3600)
             if r.returncode != 0:
                 raise RuntimeError(f"produce_episode.py --split failed: {r.stderr[-2000:]}")
         sections = json.loads((d / "sections.json").read_text())
@@ -1269,10 +1353,7 @@ episode titles concrete and specific, not generic."""
                 f"{topic}. Modern editorial style, no text, square composition, "
                 f"inviting and simple rather than photorealistic."
             )
-            r = run(["openclaw", "infer", "image", "generate", "--prompt", prompt,
-                     "--size", "1024x1024", "--output", str(cover_path)], timeout=180)
-            if r.returncode != 0:
-                raise RuntimeError(f"cover art generation failed: {r.stdout[-1000:]} {r.stderr[-1000:]}")
+            generate_image_file(prompt, cover_path)
         log["steps"].append({"step": "cover", "cover_path": str(cover_path)})
 
         finalized = []
@@ -1296,24 +1377,16 @@ episode titles concrete and specific, not generic."""
             finalized.append({"index": idx, "title": item_title, "final_path": str(final_path)})
         log["steps"].append({"step": "finalize", "finalized": finalized})
 
-        NEXTCLOUD_PUBLIC.mkdir(parents=True, exist_ok=True)
-        for sec in finalized:
-            fp = Path(sec["final_path"])
-            (NEXTCLOUD_PUBLIC / fp.name).write_bytes(fp.read_bytes())
-        (NEXTCLOUD_PUBLIC / cover_path.name).write_bytes(cover_path.read_bytes())
         meta = d / "metadata.md"
         meta.write_text(f"**Title:** {topic}\n**Season:** {season}\n")
-
-        run([str(VENV_PY), str(CASTAPOD / "scripts" / "generate_recipe_feed.py"),
-             "--recipes-dir", str(HOWTOS_DIR),
-             "--base-url", SHARE_BASE_URL,
-             "--feed-url", f"{SHARE_BASE_URL}/howtos.xml",
-             "--out", str(HOWTOS_DIR / "howtos.xml"),
-             "--series-title", HOWTO_SERIES_TITLE,
-             "--series-description", HOWTO_SERIES_DESCRIPTION,
-             "--category", "Education",
-             "--guid-prefix", "howto-ch0"], timeout=60)
-        (NEXTCLOUD_PUBLIC / "howtos.xml").write_bytes((HOWTOS_DIR / "howtos.xml").read_bytes())
+        uploads = generate_recipe_feed.build_recipe_feed(
+            HOWTOS_DIR, f"{SHARE_BASE_URL}/howtos", f"{SHARE_BASE_URL}/howtos.xml",
+            HOWTOS_DIR / "howtos.xml", HOWTO_SERIES_TITLE, HOWTO_SERIES_DESCRIPTION, category="Education", guid_prefix="howto-ch0")
+        for local, name in uploads:
+            if local.parent == d:
+                upload(local, f"howtos/{name}")
+        upload(HOWTOS_DIR / "howtos.xml", "howtos.xml")
+        publish_index()
         log["steps"].append({"step": "publish", "feed_url": f"{SHARE_BASE_URL}/howtos.xml"})
 
         failed_note = (f" ({len(failed)} section(s) — {', '.join(s['title'] for s in failed)} — "
@@ -1328,7 +1401,6 @@ episode titles concrete and specific, not generic."""
 
 
 if __name__ == "__main__":
-    port = 8765
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"production_server listening on http://0.0.0.0:{port}")
+    server = ThreadingHTTPServer((config.BIND, config.PORT), Handler)
+    print(f"production_server listening on http://{config.BIND}:{config.PORT}", flush=True)
     server.serve_forever()

@@ -37,6 +37,8 @@ def ffprobe_tags(mp3_path: Path):
 def build_recipe_feed(recipes_dir: Path, base_url: str, feed_url: str, out_path: Path,
                        series_title: str, series_description: str,
                        category: str = "Food", guid_prefix: str = "kitchen-ch0"):
+    """Write the feed; return [(local file, file name)] to upload under base_url."""
+    uploads = []
     season_map = {}
     season_map_path = recipes_dir / "season_map.json"
     if season_map_path.exists():
@@ -57,6 +59,7 @@ def build_recipe_feed(recipes_dir: Path, base_url: str, feed_url: str, out_path:
         rd_cover_url = f"{base_url}/{cover_files[0].name}" if cover_files else ""
         if rd_cover_url:
             cover_url = rd_cover_url
+            uploads.append((cover_files[0], cover_files[0].name))
 
         for mp3_path in sorted(rd.glob("*_final.mp3")):
             tags = ffprobe_tags(mp3_path)
@@ -76,6 +79,7 @@ def build_recipe_feed(recipes_dir: Path, base_url: str, feed_url: str, out_path:
             # Episode number within the season == order the section mp3s sort in (matches
             # the NN_ prefix production_server.py writes into the filename).
             episode_num = sorted(rd.glob("*_final.mp3")).index(mp3_path) + 1
+            uploads.append((mp3_path, mp3_path.name))
             pub_date = datetime.fromtimestamp(mp3_path.stat().st_mtime, tz=mtn)
             guid = f"{guid_prefix}-s{season}e{episode_num}-{slug}"
 
@@ -118,6 +122,7 @@ def build_recipe_feed(recipes_dir: Path, base_url: str, feed_url: str, out_path:
 """
     out_path.write_text(feed, encoding="utf-8")
     print(f"Wrote {out_path} ({len(items)} item(s) across {len(season_map)} recipe(s))")
+    return uploads
 
 
 if __name__ == "__main__":
