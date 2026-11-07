@@ -100,6 +100,41 @@ def custom_show(slug: str) -> dict:
     }
 
 
+def show_by_slug(slug: str) -> dict:
+    """'hidden-skeleton' means the original show; anything else is a custom show."""
+    if slug in ("hidden-skeleton", "the-hidden-skeleton"):
+        return HIDDEN_SKELETON_SHOW
+    return custom_show(slug)
+
+
+def add_feedback(text: str, show: str = "") -> str:
+    """Append one dated line to feedback.md (read into every new script's prompt)."""
+    text = " ".join(text.split())
+    if not text:
+        raise ValueError("feedback text is empty")
+    tag = f"[{show}] " if show else ""
+    line = f"- {time.strftime('%Y-%m-%d')} {tag}{text}\n"
+    with FEEDBACK_FILE.open("a", encoding="utf-8") as f:
+        f.write(line)
+    return line.strip()
+
+
+def edit_script(show: dict, n: int, old: str, new: str) -> dict:
+    """Replace one exact phrase in an episode's script.md (a QA fix). The next
+    produce-full for that episode reuses the edited script instead of redrafting."""
+    path = show["episodes_dir"] / f"ep{n:02d}" / "script.md"
+    if not path.exists():
+        raise ValueError(f"no script yet for episode {n}")
+    text = path.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count == 0:
+        raise ValueError("that phrase isn't in the script (it must match exactly)")
+    if count > 1:
+        raise ValueError(f"that phrase appears {count} times; include more words so it's unique")
+    path.write_text(text.replace(old, new), encoding="utf-8")
+    return {"episode": n, "edited": True, "script_path": str(path)}
+
+
 def list_custom_shows() -> list:
     if not SHOWS_DIR.exists():
         return []
@@ -327,7 +362,8 @@ def next_episode(show: dict):
 
 
 def lm_studio_complete(
-    prompt: str, max_tokens: int = 8000, model: str = LM_STUDIO_MODEL, context_length: int = 24576
+    prompt: str, max_tokens: int = 8000, model: str = LM_STUDIO_MODEL, context_length: int = 24576,
+    reasoning: bool = True,
 ) -> str:
     # google/gemma-4-12b-qat is a reasoning model: it spends an unpredictable chunk of
     # max_tokens on reasoning_content before emitting the actual answer, so this needs
@@ -339,12 +375,17 @@ def lm_studio_complete(
     # instead EVERYTHING uses the one model (gemma) — the Matrix bot uses it too — and
     # LM Studio's just-in-time loading keeps only that model resident. context_length is
     # kept in the signature for compatibility but no longer used.
-    body = json.dumps({
+    payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.8,
-    }).encode()
+    }
+    if not reasoning:
+        # Skip gemma's thinking for simple prompts (seconds instead of minutes); the
+        # Matrix bot uses the same switch for quick replies.
+        payload["reasoning_effort"] = "none"
+    body = json.dumps(payload).encode()
     req = urllib.request.Request(
         LM_STUDIO_URL, data=body, headers={"Content-Type": "application/json"}
     )
@@ -637,8 +678,7 @@ def generate_dad_joke() -> dict:
         "Write one short, original, family-friendly dad joke. Output ONLY the joke "
         "text, no preamble, no surrounding quotation marks, one or two lines max."
     )
-    # gemma reasons before answering; give it room (3000 tokens wasn't enough).
-    text = lm_studio_complete(prompt, max_tokens=8000).strip()
+    text = lm_studio_complete(prompt, max_tokens=300, reasoning=False).strip()
     return {"type": "text", "title": "Dad Joke", "text": text}
 
 
@@ -776,6 +816,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/status":
             return self._json(200, {"busy": BUSY.locked(), "current": CURRENT_JOB.get("id"),
                                     "job": JOBS.get(CURRENT_JOB.get("id"))})
+        if self.path == "/feedback":
+            return self._json(200, {"feedback": read_feedback()})
+        m = re.match(r"^/shows/([a-z0-9-]+)/episodes/(\d+)/script$", self.path)
+        if m:
+            try:
+                d = show_by_slug(m.group(1))["episodes_dir"] / f"ep{int(m.group(2)):02d}"
+                path = d / "script.md"
+                if not path.exists():
+                    return self._json(404, {"error": "no script yet for that episode"})
+                return self._json(200, {"script": path.read_text(encoding="utf-8")})
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
         m = re.match(r"^/jobs/([0-9a-f]+)$", self.path)
         if m:
             job = JOBS.get(m.group(1))
@@ -783,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/shows/([a-z0-9-]+)/next$", self.path)
         if m:
             try:
-                return self._json(200, next_episode(custom_show(m.group(1))))
+                return self._json(200, next_episode(show_by_slug(m.group(1))))
             except Exception as e:
                 return self._json(500, {"error": str(e)})
         self._json(404, {"error": "not found"})
@@ -801,6 +853,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, result)
             except Exception as e:
                 return self._json(500, {"error": str(e)})
+
+        if self.path == "/feedback":
+            try:
+                return self._json(200, {"added": add_feedback(body.get("text", ""), body.get("show", ""))})
+            except Exception as e:
+                return self._json(400, {"error": str(e)})
+        m = re.match(r"^/shows/([a-z0-9-]+)/episodes/(\d+)/script/edit$", self.path)
+        if m:
+            try:
+                return self._json(200, edit_script(show_by_slug(m.group(1)), int(m.group(2)),
+                                                   body.get("old", ""), body.get("new", "")))
+            except Exception as e:
+                return self._json(400, {"error": str(e)})
 
         if self.path == "/recipes/produce":
             return self._run_job("recipe: " + str(body.get("recipe", "")), body,
@@ -824,7 +889,7 @@ class Handler(BaseHTTPRequestHandler):
             if not m:
                 return self._json(404, {"error": "not found"})
             try:
-                show = custom_show(m.group(1))
+                show = show_by_slug(m.group(1))
             except Exception as e:
                 return self._json(500, {"error": str(e)})
             n, stage = int(m.group(2)), m.group(3).replace("-", "_")
