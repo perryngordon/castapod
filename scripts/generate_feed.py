@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
 """Generate a podcast RSS feed (with Podcasting 2.0 chapters) from episode folders.
 
-Each episode folder under --episodes-dir must contain:
-  metadata.md (parsed loosely for Series/Title/Genre/Keywords/Description)
-  chapters.json (list of {"title": ..., "start_seconds": ...})
-  a .mp3 file (the final tagged episode audio)
-  a cover .png
+Each episode folder under --episodes-dir (ep01, ep02, ...) must contain:
+  metadata.md   (parsed loosely for Title/Description/Published)
+  a *_final.mp3 (the final tagged episode audio)
+  a *cover*.png
+  chapters.json (optional; list of {"title": ..., "start_seconds": ...})
 
-Enclosure/image URLs point at files already uploaded to a Nextcloud public
-share, addressed via its WebDAV endpoint:
-  https://<host>/public.php/dav/files/<share_token>/<filename>
+Files are published under <base-url>/<episode folder>/<file name>, e.g.
+  https://podcast.thefile.place/ep03/episode3_final.mp3
+so every episode's podcast_chapters.json gets its own URL.
+
+The publish date comes from a "**Published:**" line in metadata.md (ISO 8601) if present,
+otherwise from the final mp3's modification time. It is then written back to metadata.md,
+so dates stay fixed when new episodes are added.
 """
 
 import argparse
 import json
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -39,6 +43,7 @@ def parse_metadata(md_path: Path):
         "title": field("Title"),
         "genre": field("Genre"),
         "description": field("Description"),
+        "published": field("Published"),
     }
 
 
@@ -46,17 +51,39 @@ def rfc822(dt: datetime) -> str:
     return dt.strftime("%a, %d %b %Y %H:%M:%S %z")
 
 
-def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path):
-    episode_dirs = sorted(p for p in episodes_dir.iterdir() if p.is_dir())
-    items_xml = []
-    mtn = timezone(timedelta(hours=-6))
-    pub_base = datetime(2026, 8, 17, 12, 0, 0, tzinfo=mtn)
+def episode_number(ep_dir: Path) -> int:
+    m = re.match(r"ep(\d+)$", ep_dir.name)
+    return int(m.group(1)) if m else 0
 
-    for i, ep_dir in enumerate(episode_dirs):
+
+def publish_date(meta: dict, meta_path: Path, mp3_path: Path) -> datetime:
+    if meta["published"]:
+        try:
+            return datetime.fromisoformat(meta["published"])
+        except ValueError:
+            pass
+    dt = datetime.fromtimestamp(mp3_path.stat().st_mtime, tz=timezone.utc).replace(microsecond=0)
+    with meta_path.open("a", encoding="utf-8") as f:
+        f.write(f"\n**Published:** {dt.isoformat()}\n")
+    return dt
+
+
+def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path):
+    """Write the feed and return the list of (local file, published path) to upload."""
+    episode_dirs = sorted(
+        (p for p in episodes_dir.iterdir() if p.is_dir() and episode_number(p) > 0),
+        key=episode_number,
+    )
+    items_xml = []
+    uploads = []
+    series_cover_url = ""
+
+    for ep_dir in episode_dirs:
+        n = episode_number(ep_dir)
         meta_path = ep_dir / "metadata.md"
         chapters_path = ep_dir / "chapters.json"
-        mp3_files = list(ep_dir.glob("*_final.mp3"))
-        cover_files = [p for p in ep_dir.glob("*cover*.png")]
+        mp3_files = sorted(ep_dir.glob("*_final.mp3"))
+        cover_files = sorted(ep_dir.glob("*cover*.png"))
         if not (meta_path.exists() and mp3_files and cover_files):
             continue
 
@@ -64,12 +91,17 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
         mp3_path = mp3_files[0]
         cover_path = cover_files[0]
         chapters = json.loads(chapters_path.read_text()) if chapters_path.exists() else []
+        prefix = f"{base_url}/{ep_dir.name}"
 
-        mp3_url = f"{base_url}/{mp3_path.name}"
-        cover_url = f"{base_url}/{cover_path.name}"
+        mp3_url = f"{prefix}/{mp3_path.name}"
+        cover_url = f"{prefix}/{cover_path.name}"
+        uploads += [(mp3_path, f"{ep_dir.name}/{mp3_path.name}"),
+                    (cover_path, f"{ep_dir.name}/{cover_path.name}")]
+        if not series_cover_url:
+            series_cover_url = cover_url  # the first episode's art doubles as series art
         size_bytes = mp3_path.stat().st_size
-        pub_date = pub_base - timedelta(days=(len(episode_dirs) - 1 - i) * 7)
-        guid = f"hidden-skeleton-ep{i+1:02d}"
+        pub_date = publish_date(meta, meta_path, mp3_path)
+        guid = f"hidden-skeleton-ep{n:02d}"
 
         chapters_json_url = ""
         if chapters:
@@ -80,9 +112,9 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
                     {"startTime": c["start_seconds"], "title": c["title"]} for c in chapters
                 ],
             }, indent=2))
-            chapters_json_url = f"{base_url}/{pc_chapters_path.name}"
+            chapters_json_url = f"{prefix}/{pc_chapters_path.name}"
+            uploads.append((pc_chapters_path, f"{ep_dir.name}/{pc_chapters_path.name}"))
 
-        # duration from last chapter start isn't total length; probe via soundfile if available
         try:
             import soundfile as sf
             info = sf.info(str(mp3_path))
@@ -108,12 +140,10 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
       <enclosure url="{escape(mp3_url)}" length="{size_bytes}" type="audio/mpeg"/>
       <itunes:image href="{escape(cover_url)}"/>
       <itunes:duration>{duration_str}</itunes:duration>
-      <itunes:episode>{i+1}</itunes:episode>
+      <itunes:episode>{n}</itunes:episode>
       <itunes:explicit>false</itunes:explicit>
       {chapters_tag}
     </item>""")
-
-    series_cover_url = f"{base_url}/{cover_files[0].name}" if episode_dirs else ""
 
     feed = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"
@@ -127,17 +157,18 @@ def build_feed(episodes_dir: Path, base_url: str, feed_url: str, out_path: Path)
     <atom:link href="{escape(feed_url)}" rel="self" type="application/rss+xml"/>
     <language>{SERIES_LANGUAGE}</language>
     <itunes:author>{escape(SERIES_AUTHOR)}</itunes:author>
+    <itunes:owner><itunes:name>{escape(SERIES_AUTHOR)}</itunes:name></itunes:owner>
     <itunes:explicit>false</itunes:explicit>
     <itunes:image href="{escape(series_cover_url)}"/>
     <itunes:category text="Education"/>
     <generator>castapod podcast agent</generator>
-    {''.join(items_xml)}
+    {''.join(reversed(items_xml))}
   </channel>
 </rss>
 """
     out_path.write_text(feed, encoding="utf-8")
-    print(f"Wrote {out_path} ({len(episode_dirs)} episode(s))")
-    return [ep_dir / "podcast_chapters.json" for ep_dir in episode_dirs if (ep_dir / "chapters.json").exists()]
+    print(f"Wrote {out_path} ({len(items_xml)} episode(s))")
+    return uploads
 
 
 if __name__ == "__main__":
@@ -147,4 +178,5 @@ if __name__ == "__main__":
     parser.add_argument("--feed-url", required=True, help="Public URL the feed itself will be served from")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
-    build_feed(args.episodes_dir, args.base_url, args.feed_url, args.out)
+    for local, remote in build_feed(args.episodes_dir, args.base_url, args.feed_url, args.out):
+        print(f"upload {local} -> {remote}")
